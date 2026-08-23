@@ -1796,19 +1796,27 @@ openDocumentIntro(key);
 
     async function persistSignedDocument(data) {
       const packetRef = doc(db, "documentPackets", activePacket.flightId);
+      const latestPacketSnap = await getDoc(packetRef);
+      const latestPacket = latestPacketSnap.exists()
+        ? {
+            id: latestPacketSnap.id,
+            ...latestPacketSnap.data()
+          }
+        : activePacket;
+
       const currentDocuments = {
-        ...(activePacket.documents || {})
+        ...(latestPacket.documents || {})
       };
 
       currentDocuments[activeDocKey] = {
-        ...getDocumentState(activePacket, activeDocKey),
+        ...getDocumentState(latestPacket, activeDocKey),
         ...data,
         signed: true,
         signedAt: new Date().toISOString()
       };
 
       const updatedPacket = {
-        ...activePacket,
+        ...latestPacket,
         documents: currentDocuments
       };
 
@@ -1968,6 +1976,64 @@ const documentsComplete = areDocumentsComplete(updatedPacket);
     async function ensurePacketExists(flightId, flight) {
       if (packets.has(flightId)) return packets.get(flightId);
 
+      const packetRef = doc(db, "documentPackets", flightId);
+      const existingPacketSnap = await getDoc(packetRef);
+
+      if (existingPacketSnap.exists()) {
+        const existingPacket = {
+          id: existingPacketSnap.id,
+          ...existingPacketSnap.data()
+        };
+
+        const requiredDocuments = getRequiredDocumentKeys(existingPacket, flight);
+        const existingDocuments = {
+          ...(existingPacket.documents || {})
+        };
+        let needsMissingDocumentPatch = false;
+
+        requiredDocuments.forEach((key) => {
+          if (!existingDocuments[key]) {
+            existingDocuments[key] = {
+              key,
+              title: DOC_CONFIG[key].title,
+              required: true,
+              signed: false,
+              method: "",
+              answers: [],
+              signatureDataUrl: "",
+              photoPath: "",
+              photoURL: "",
+              signedAt: null
+            };
+            needsMissingDocumentPatch = true;
+          }
+        });
+
+        if (needsMissingDocumentPatch) {
+          const patchedPacket = {
+            ...existingPacket,
+            requiredDocuments,
+            documents: existingDocuments
+          };
+
+          await setDoc(
+            packetRef,
+            {
+              requiredDocuments,
+              documents: existingDocuments,
+              preDepartureDocumentsComplete: arePreDepartureDocumentsComplete(patchedPacket),
+              documentsComplete: areDocumentsComplete(patchedPacket),
+              updatedAt: serverTimestamp()
+            },
+            { merge: true }
+          );
+
+          return patchedPacket;
+        }
+
+        return existingPacket;
+      }
+
       const requiredDocuments = getRequiredDocumentKeys({}, flight);
       const documents = {};
 
@@ -2016,7 +2082,7 @@ usPreclearance: flight.usPreclearance === true
         updatedAt: serverTimestamp()
       };
 
-      await setDoc(doc(db, "documentPackets", flightId), packet, { merge: true });
+      await setDoc(packetRef, packet, { merge: true });
       return packet;
     }
 
